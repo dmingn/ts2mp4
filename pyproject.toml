@@ -23,7 +23,7 @@ dev = [
     "pytest-asyncio>=1.5.0",
     "pytest-mock>=3.17.0",
     "ruff>=0.17.5",
-    "types-tqdm>=4.70.0.20261102",
+    "types-tqdm>=4.70.0.20261122",
 ]
 
 [tool.hatch.version]
