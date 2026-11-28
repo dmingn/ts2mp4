@@ -9,6 +9,7 @@ from .audio_encoder import build_file_conversion_plan_for_audio_encoding
 from .conversion import execute_conversion
 from .conversion_plan import FileConversionPlan
 from .converted_video_file import ConvertedVideoFile
+from .disk_space import require_space_for_file
 from .ffmpeg import FFmpegRunner, is_libfdk_aac_available
 from .quality_check import check_audio_quality
 from .stream_integrity import IntegrityReport, check_integrity
@@ -87,6 +88,7 @@ def ts2mp4(
             "fixed 5.1ch."
         )
 
+    require_space_for_file(output_path.parent, input_file.path)
     video_encoded_file = execute_conversion(
         build_file_conversion_plan_for_video_encoding(
             input_file, crf=crf, preset=preset
@@ -115,6 +117,7 @@ def ts2mp4(
 
     logger.info("Attempting to encode audio streams.")
     temp_output_file = output_path.with_suffix(output_path.suffix + ".temp")
+    require_space_for_file(temp_output_file.parent, output_path)
     audio_encoded_file = execute_conversion(
         build_file_conversion_plan_for_audio_encoding(
             original_file=input_file,

@@ -34,6 +34,12 @@ def check_timing(mocker: MockerFixture) -> MagicMock:
 
 
 @pytest.fixture(autouse=True)
+def require_space_for_file(mocker: MockerFixture) -> MagicMock:
+    """Patch the free-space check so that encoding is allowed by default."""
+    return mocker.patch("ts2mp4.ts2mp4.require_space_for_file")
+
+
+@pytest.fixture(autouse=True)
 def find_streams_requiring_fixed_surround(mocker: MockerFixture) -> MagicMock:
     """Patch the channel analysis so that no stream requires fixed 5.1ch by default."""
     return mocker.patch(
@@ -108,6 +114,49 @@ def test_ts2mp4_builds_video_file_conversion_plan_with_given_parameters(
     mock_build_video_file_conversion_plan.assert_called_once_with(
         mock_video_file, crf=crf, preset=preset
     )
+
+
+@pytest.mark.unit
+def test_ts2mp4_requires_input_file_size_before_video_encoding(
+    mock_video_file: VideoFile,
+    mocker: MockerFixture,
+    ffmpeg_runner: FakeFFmpegRunner,
+    require_space_for_file: MagicMock,
+) -> None:
+    """Require free space equal to the input file size before video encoding."""
+    # Arrange
+    output_file = mock_video_file.path.with_name("output.mkv")
+    mocker.patch("ts2mp4.ts2mp4.build_file_conversion_plan_for_video_encoding")
+    mocker.patch("ts2mp4.ts2mp4.execute_conversion")
+    mocker.patch("ts2mp4.ts2mp4.check_integrity", return_value=_OK_REPORT)
+
+    # Act
+    ts2mp4(mock_video_file, output_file, 23, 5, ffmpeg_runner)
+
+    # Assert
+    require_space_for_file.assert_called_once_with(
+        output_file.parent, mock_video_file.path
+    )
+
+
+@pytest.mark.unit
+def test_ts2mp4_does_not_encode_video_when_free_space_is_insufficient(
+    mock_video_file: VideoFile,
+    mocker: MockerFixture,
+    ffmpeg_runner: FakeFFmpegRunner,
+    require_space_for_file: MagicMock,
+) -> None:
+    """Do not start video encoding when the output directory lacks free space."""
+    # Arrange
+    output_file = Path("output.mkv")
+    require_space_for_file.side_effect = RuntimeError("Not enough free space")
+    mock_execute_conversion = mocker.patch("ts2mp4.ts2mp4.execute_conversion")
+
+    # Act & Assert
+    with pytest.raises(RuntimeError, match="Not enough free space"):
+        ts2mp4(mock_video_file, output_file, 23, 5, ffmpeg_runner)
+
+    mock_execute_conversion.assert_not_called()
 
 
 @pytest.mark.unit
@@ -438,6 +487,46 @@ def test_ts2mp4_builds_audio_file_conversion_plan_for_fixed_surround_streams(
         fixed_surround_source_indices=frozenset({2}),
         libfdk_aac_available=False,
     )
+
+
+@pytest.mark.unit
+def test_ts2mp4_requires_video_output_size_before_audio_encoding(
+    mock_video_file: VideoFile,
+    audio_fallback_mocks: _AudioFallbackMocks,
+    ffmpeg_runner: FakeFFmpegRunner,
+    require_space_for_file: MagicMock,
+) -> None:
+    """Require free space equal to the video output size before audio encoding."""
+    # Arrange
+    output_file = Path("output.mkv")
+
+    # Act
+    ts2mp4(mock_video_file, output_file, 23, 5, ffmpeg_runner)
+
+    # Assert
+    assert require_space_for_file.call_args_list[1].args == (
+        output_file.parent,
+        output_file,
+    )
+
+
+@pytest.mark.unit
+def test_ts2mp4_does_not_encode_audio_when_free_space_is_insufficient(
+    mock_video_file: VideoFile,
+    audio_fallback_mocks: _AudioFallbackMocks,
+    ffmpeg_runner: FakeFFmpegRunner,
+    require_space_for_file: MagicMock,
+) -> None:
+    """Do not start audio encoding when the output directory lacks free space."""
+    # Arrange
+    output_file = Path("output.mkv")
+    require_space_for_file.side_effect = [None, RuntimeError("Not enough free space")]
+
+    # Act & Assert
+    with pytest.raises(RuntimeError, match="Not enough free space"):
+        ts2mp4(mock_video_file, output_file, 23, 5, ffmpeg_runner)
+
+    assert audio_fallback_mocks.execute_conversion.call_count == 1
 
 
 @pytest.mark.unit
