@@ -5,7 +5,7 @@ updates:
     schedule:
       interval: "weekly"
     groups:
-      uv-minor-patch-updates:
+      minor-patch-updates:
         patterns:
           - "*"
         update-types:
@@ -16,7 +16,7 @@ updates:
     schedule:
       interval: "weekly"
     groups:
-      github-actions-minor-patch-updates:
+      minor-patch-updates:
         patterns:
           - "*"
         update-types:
