@@ -3,7 +3,7 @@
 import asyncio
 import math
 from pathlib import Path
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Literal
 from unittest.mock import MagicMock
 
 import pytest
@@ -23,12 +23,15 @@ from ts2mp4.ffmpeg import FFmpegProcessError, SubprocessFFmpegRunner
 from ts2mp4.ffmpeg_input_args import build_input_args
 from ts2mp4.quality_check import (
     ASDR_THRESHOLD_DB,
+    SILENCE_RMS_DB,
     AudioQualityReport,
+    StreamComparison,
     build_comparison_args,
     build_reference_args,
     check_audio_quality,
     get_asdr,
     parse_asdr,
+    parse_rms_db,
 )
 from ts2mp4.video_file import AudioStream, Stream, VideoFile, VideoStream
 
@@ -131,6 +134,41 @@ async def test_parse_asdr_reads_negative_nan_as_nan() -> None:
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
+    "side, expected",
+    [
+        pytest.param("ref", (-30.5, -95.2), id="source"),
+        pytest.param("enc", (-31.0, -90.4), id="encoded"),
+    ],
+)
+def test_parse_rms_db_reads_channels_of_one_side(
+    side: Literal["ref", "enc"], expected: tuple[float, ...]
+) -> None:
+    """parse_rms_db reads the RMS of every channel of the requested side."""
+    # Arrange
+    ffmpeg_output = (
+        "[astats@ref @ 0x1] Channel: 1\n"
+        "[astats@ref @ 0x1] RMS level dB: -30.5\n"
+        "[astats@ref @ 0x1] Channel: 2\n"
+        "[astats@ref @ 0x1] RMS level dB: -95.2\n"
+        "[astats@ref @ 0x1] Overall\n"
+        "[astats@ref @ 0x1] RMS level dB: -33.0\n"
+        "[astats@enc @ 0x2] Channel: 1\n"
+        "[astats@enc @ 0x2] RMS level dB: -31.0\n"
+        "[astats@enc @ 0x2] Channel: 2\n"
+        "[astats@enc @ 0x2] RMS level dB: -90.4\n"
+        "[astats@enc @ 0x2] Overall\n"
+        "[astats@enc @ 0x2] RMS level dB: -34.0\n"
+    )
+
+    # Act
+    rms_db = parse_rms_db(ffmpeg_output.splitlines(), side)
+
+    # Assert
+    assert rms_db == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
     "asdr, expected",
     [
         pytest.param((30.0, ASDR_THRESHOLD_DB), frozenset(), id="all_at_or_above"),
@@ -146,6 +184,56 @@ def test_audio_quality_report_degraded_output_indices(
     """A stream is degraded unless every measured channel reaches the ASDR threshold."""
     # Arrange
     report = AudioQualityReport(asdr_by_output_index={1: asdr})
+
+    # Act
+    degraded_output_indices = report.degraded_output_indices
+
+    # Assert
+    assert degraded_output_indices == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "source_rms_db, encoded_rms_db, expected",
+    [
+        pytest.param(
+            (-30.0, SILENCE_RMS_DB),
+            (-31.0, SILENCE_RMS_DB - 10.0),
+            frozenset(),
+            id="both_near_silent",
+        ),
+        pytest.param(
+            (-30.0, SILENCE_RMS_DB + 0.01),
+            (-31.0, SILENCE_RMS_DB - 10.0),
+            frozenset({1}),
+            id="source_above_floor",
+        ),
+        pytest.param(
+            (-30.0, SILENCE_RMS_DB - 10.0),
+            (-31.0, SILENCE_RMS_DB + 0.01),
+            frozenset({1}),
+            id="encoded_above_floor",
+        ),
+        pytest.param(
+            (-30.0, float("-inf")),
+            (-31.0, -90.4),
+            frozenset(),
+            id="source_digital_silence",
+        ),
+    ],
+)
+def test_audio_quality_report_ignores_near_silent_low_asdr_channels(
+    source_rms_db: tuple[float, ...],
+    encoded_rms_db: tuple[float, ...],
+    expected: frozenset[int],
+) -> None:
+    """A low-ASDR channel is ignored only when both sides are near-silent."""
+    # Arrange
+    report = AudioQualityReport(
+        asdr_by_output_index={1: (30.0, 2.65)},
+        source_rms_db_by_output_index={1: source_rms_db},
+        encoded_rms_db_by_output_index={1: encoded_rms_db},
+    )
 
     # Act
     degraded_output_indices = report.degraded_output_indices
@@ -218,7 +306,19 @@ def test_build_comparison_args_compares_stdin_with_re_encoded_stream() -> None:
         "pipe:0",
         *build_input_args(Path("converted.mkv")),
         "-filter_complex",
-        "[0:0][1:2]asdr",
+        (
+            "[0:0]asplit=2[ref][refstats];"
+            "[1:2]asplit=2[enc][encstats];"
+            "[ref][enc]asdr[asdr];"
+            "[refstats]astats@ref=metadata=1:reset=0[refout];"
+            "[encstats]astats@enc=metadata=1:reset=0[encout]"
+        ),
+        "-map",
+        "[asdr]",
+        "-map",
+        "[refout]",
+        "-map",
+        "[encout]",
         "-f",
         "null",
         "-",
@@ -271,6 +371,50 @@ async def test_get_asdr_logs_asdr_of_each_stream(
     assert [call.args[0] for call in mock_logger_info.call_args_list] == [
         "Audio quality for stream 0: ASDR=[30.00, 31.50]dB",
         "Audio quality for stream 2: ASDR=[30.00, 31.50]dB",
+    ]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_get_asdr_logs_ignored_near_silent_channels(
+    tmp_path: Path, mocker: MockerFixture
+) -> None:
+    """Log the channels ignored because both sides are near-silent."""
+    # Arrange
+    ffmpeg_runner = FakeFFmpegRunner(
+        stderr_lines=[
+            "[Parsed_asdr_0 @ 0x456] SDR ch0: 30.00 dB",
+            "[Parsed_asdr_0 @ 0x456] SDR ch1: 2.65 dB",
+            "[astats@ref @ 0x1] Channel: 1",
+            "[astats@ref @ 0x1] RMS level dB: -30.00",
+            "[astats@ref @ 0x1] Channel: 2",
+            "[astats@ref @ 0x1] RMS level dB: -95.20",
+            "[astats@enc @ 0x2] Channel: 1",
+            "[astats@enc @ 0x2] RMS level dB: -30.10",
+            "[astats@enc @ 0x2] Channel: 2",
+            "[astats@enc @ 0x2] RMS level dB: -90.40",
+        ]
+    )
+    converted_file = _converted_file_with_audio_streams(
+        tmp_path, EncodeAudioWithNativeAac()
+    )
+    mock_logger_info = mocker.patch("ts2mp4.quality_check.logger.info")
+
+    # Act
+    await get_asdr(converted_file, ffmpeg_runner)
+
+    # Assert
+    assert [call.args[0] for call in mock_logger_info.call_args_list] == [
+        "Audio quality for stream 0: ASDR=[30.00, 2.65]dB",
+        (
+            "Ignoring near-silent channels [1] of stream 0: "
+            "source RMS=[-30.00, -95.20]dB, encoded RMS=[-30.10, -90.40]dB"
+        ),
+        "Audio quality for stream 2: ASDR=[30.00, 2.65]dB",
+        (
+            "Ignoring near-silent channels [1] of stream 2: "
+            "source RMS=[-30.00, -95.20]dB, encoded RMS=[-30.10, -90.40]dB"
+        ),
     ]
 
 
@@ -329,17 +473,25 @@ def test_check_audio_quality_reports_asdr_of_each_stream(
 ) -> None:
     """check_audio_quality wraps the ASDR of each stream in a report."""
     # Arrange
-    asdr_by_output_index = {1: (30.0,)}
+    comparison = StreamComparison(
+        asdr=(30.0,),
+        source_rms_db=(-24.0,),
+        encoded_rms_db=(-24.1,),
+    )
     mocker.patch(
-        "ts2mp4.quality_check.get_asdr",
-        return_value=asdr_by_output_index,
+        "ts2mp4.quality_check.get_stream_comparisons",
+        return_value={1: comparison},
     )
 
     # Act
     report = check_audio_quality(MagicMock(spec=ConvertedVideoFile), FakeFFmpegRunner())
 
     # Assert
-    assert report == AudioQualityReport(asdr_by_output_index=asdr_by_output_index)
+    assert report == AudioQualityReport(
+        asdr_by_output_index={1: (30.0,)},
+        source_rms_db_by_output_index={1: (-24.0,)},
+        encoded_rms_db_by_output_index={1: (-24.1,)},
+    )
 
 
 @pytest.mark.integration
